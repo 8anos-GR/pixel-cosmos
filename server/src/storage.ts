@@ -22,7 +22,12 @@ type RedisConstructor = new (
   }
 ) => RedisClient;
 
-const CHUNK_BYTE_LEN = CHUNK_SIZE * CHUNK_SIZE; // 65,536 bytes
+export interface SetPixelResult {
+  changed: boolean;
+  previousColor: number;
+}
+
+const CHUNK_BYTE_LEN = CHUNK_SIZE * CHUNK_SIZE;
 const LOCAL_DATA_DIR = path.resolve(process.cwd(), "data", "chunks");
 const FLUSH_INTERVAL_MS = 5000;
 
@@ -33,7 +38,7 @@ export class ChunkStorage {
   private flushTimer: NodeJS.Timeout | null = null;
   private flushing = false;
 
-  constructor() {
+  public async init(): Promise<void> {
     const redisUrl = process.env.REDIS_URL;
     if (redisUrl) {
       const RedisCtor = Redis as unknown as RedisConstructor;
@@ -43,13 +48,16 @@ export class ChunkStorage {
       });
       console.log("[Storage] Connected to Redis persistence.");
     } else {
+      await fs.mkdir(LOCAL_DATA_DIR, { recursive: true });
       console.log(`[Storage] No REDIS_URL set. Using local disk persistence at ${LOCAL_DATA_DIR}`);
     }
 
-    this.flushTimer = setInterval(() => {
-      void this.flushDirtyChunks();
-    }, FLUSH_INTERVAL_MS);
-    this.flushTimer.unref?.();
+    if (!this.flushTimer) {
+      this.flushTimer = setInterval(() => {
+        void this.flushDirtyChunks();
+      }, FLUSH_INTERVAL_MS);
+      this.flushTimer.unref?.();
+    }
   }
 
   public chunkKey(cx: number, cy: number): string {
@@ -109,15 +117,18 @@ export class ChunkStorage {
     lx: number,
     ly: number,
     color: number
-  ): Promise<void> {
+  ): Promise<SetPixelResult> {
     const chunk = await this.getChunk(cx, cy);
     const index = ly * CHUNK_SIZE + lx;
-    if (chunk[index] === color) {
-      return;
+    const previousColor = chunk[index] ?? 0;
+
+    if (previousColor === color) {
+      return { changed: false, previousColor };
     }
 
     chunk[index] = color;
     this.dirty.add(this.chunkKey(cx, cy));
+    return { changed: true, previousColor };
   }
 
   public async flushDirtyChunks(): Promise<void> {
