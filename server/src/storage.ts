@@ -3,19 +3,41 @@ import path from "node:path";
 import Redis from "ioredis";
 import { CHUNK_SIZE } from "./config.js";
 
+interface RedisPipeline {
+  set(key: string, value: Buffer): unknown;
+  exec(): Promise<unknown>;
+}
+
+interface RedisClient {
+  getBuffer(key: string): Promise<Buffer | null>;
+  pipeline(): RedisPipeline;
+  quit(): Promise<unknown>;
+}
+
+type RedisConstructor = new (
+  url: string,
+  options?: {
+    maxRetriesPerRequest?: number;
+    tls?: Record<string, unknown>;
+  }
+) => RedisClient;
+
 const CHUNK_BYTE_LEN = CHUNK_SIZE * CHUNK_SIZE; // 65,536 bytes
 const LOCAL_DATA_DIR = path.resolve(process.cwd(), "data", "chunks");
+const FLUSH_INTERVAL_MS = 5000;
 
 export class ChunkStorage {
   private cache = new Map<string, Uint8Array>();
   private dirty = new Set<string>();
-  private redis: Redis | null = null;
+  private redis: RedisClient | null = null;
   private flushTimer: NodeJS.Timeout | null = null;
+  private flushing = false;
 
   constructor() {
     const redisUrl = process.env.REDIS_URL;
     if (redisUrl) {
-      this.redis = new Redis(redisUrl, {
+      const RedisCtor = Redis as unknown as RedisConstructor;
+      this.redis = new RedisCtor(redisUrl, {
         maxRetriesPerRequest: 3,
         tls: redisUrl.startsWith("rediss://") ? {} : undefined
       });
@@ -23,103 +45,144 @@ export class ChunkStorage {
     } else {
       console.log(`[Storage] No REDIS_URL set. Using local disk persistence at ${LOCAL_DATA_DIR}`);
     }
-  }
 
-  async init(): Promise<void> {
-    if (!this.redis) {
-      await fs.mkdir(LOCAL_DATA_DIR, { recursive: true });
-    }
     this.flushTimer = setInterval(() => {
-      this.flushDirtyChunks().catch((err) => console.error("[Storage] Flush error:", err));
-    }, 5000);
+      void this.flushDirtyChunks();
+    }, FLUSH_INTERVAL_MS);
+    this.flushTimer.unref?.();
   }
 
-  private key(cx: number, cy: number): string {
+  public chunkKey(cx: number, cy: number): string {
     return `${cx}_${cy}`;
   }
 
-  async getChunk(cx: number, cy: number): Promise<Uint8Array> {
-    const k = this.key(cx, cy);
-    const cached = this.cache.get(k);
-    if (cached) return cached;
+  private redisKey(key: string): string {
+    return `pixel-cosmos:chunk:${key}`;
+  }
 
-    let data: Uint8Array | null = null;
+  private diskFilePath(key: string): string {
+    return path.join(LOCAL_DATA_DIR, `${key}.bin`);
+  }
+
+  public async getChunk(cx: number, cy: number): Promise<Uint8Array> {
+    const key = this.chunkKey(cx, cy);
+    const cached = this.cache.get(key);
+    if (cached) {
+      return cached;
+    }
 
     if (this.redis) {
-      const buf = await this.redis.getBuffer(`chunk:${k}`);
-      if (buf && buf.length === CHUNK_BYTE_LEN) {
-        data = new Uint8Array(buf);
+      try {
+        const buf = await this.redis.getBuffer(this.redisKey(key));
+        if (buf && buf.byteLength === CHUNK_BYTE_LEN) {
+          const data = new Uint8Array(buf.buffer, buf.byteOffset, CHUNK_BYTE_LEN).slice();
+          this.cache.set(key, data);
+          return data;
+        }
+      } catch (err) {
+        console.error(`[Storage] Redis read failed for chunk ${key}:`, err);
       }
     } else {
       try {
-        const filePath = path.join(LOCAL_DATA_DIR, `${k}.bin`);
-        const buf = await fs.readFile(filePath);
-        if (buf.length === CHUNK_BYTE_LEN) {
-          data = new Uint8Array(buf);
+        const buf = await fs.readFile(this.diskFilePath(key));
+        if (buf.byteLength === CHUNK_BYTE_LEN) {
+          const data = new Uint8Array(buf.buffer, buf.byteOffset, CHUNK_BYTE_LEN).slice();
+          this.cache.set(key, data);
+          return data;
         }
-      } catch {
-        // Chunk hasn't been created yet
+      } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== "ENOENT") {
+          console.error(`[Storage] Disk read failed for chunk ${key}:`, err);
+        }
       }
     }
 
-    if (!data) {
-      data = new Uint8Array(CHUNK_BYTE_LEN); // All 0s (default ocean/background color)
-    }
-
-    this.cache.set(k, data);
-    return data;
+    const empty = new Uint8Array(CHUNK_BYTE_LEN);
+    this.cache.set(key, empty);
+    return empty;
   }
 
-  async setPixel(
+  public async setPixel(
     cx: number,
     cy: number,
     lx: number,
     ly: number,
     color: number
-  ): Promise<{ changed: boolean; previousColor: number }> {
+  ): Promise<void> {
     const chunk = await this.getChunk(cx, cy);
-    const offset = ly * CHUNK_SIZE + lx;
-    const previousColor = chunk[offset];
-
-    if (previousColor === color) {
-      return { changed: false, previousColor };
+    const index = ly * CHUNK_SIZE + lx;
+    if (chunk[index] === color) {
+      return;
     }
 
-    chunk[offset] = color;
-    this.dirty.add(this.key(cx, cy));
-    return { changed: true, previousColor };
+    chunk[index] = color;
+    this.dirty.add(this.chunkKey(cx, cy));
   }
 
-  async flushDirtyChunks(): Promise<void> {
-    if (this.dirty.size === 0) return;
+  public async flushDirtyChunks(): Promise<void> {
+    if (this.flushing || this.dirty.size === 0) {
+      return;
+    }
 
+    this.flushing = true;
     const keysToFlush = Array.from(this.dirty);
     this.dirty.clear();
 
-    if (this.redis) {
-      const pipeline = this.redis.pipeline();
-      for (const k of keysToFlush) {
-        const data = this.cache.get(k);
+    try {
+      const entries: Array<{ key: string; data: Uint8Array }> = [];
+      for (const key of keysToFlush) {
+        const data = this.cache.get(key);
         if (data) {
-          pipeline.set(`chunk:${k}`, Buffer.from(data));
+          entries.push({ key, data });
         }
       }
-      await pipeline.exec();
-    } else {
-      await Promise.all(
-        keysToFlush.map(async (k) => {
-          const data = this.cache.get(k);
-          if (data) {
-            await fs.writeFile(path.join(LOCAL_DATA_DIR, `${k}.bin`), data);
-          }
-        })
-      );
+
+      if (entries.length === 0) {
+        return;
+      }
+
+      if (this.redis) {
+        const pipe = this.redis.pipeline();
+        for (const { key, data } of entries) {
+          pipe.set(this.redisKey(key), Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+        }
+        await pipe.exec();
+      } else {
+        await fs.mkdir(LOCAL_DATA_DIR, { recursive: true });
+        await Promise.all(
+          entries.map(({ key, data }) =>
+            fs.writeFile(this.diskFilePath(key), Buffer.from(data.buffer, data.byteOffset, data.byteLength))
+          )
+        );
+      }
+    } catch (err) {
+      console.error("[Storage] Failed to flush dirty chunks:", err);
+      for (const key of keysToFlush) {
+        if (this.cache.has(key)) {
+          this.dirty.add(key);
+        }
+      }
+    } finally {
+      this.flushing = false;
     }
   }
 
-  async shutdown(): Promise<void> {
-    if (this.flushTimer) clearInterval(this.flushTimer);
+  public async shutdown(): Promise<void> {
+    if (this.flushTimer) {
+      clearInterval(this.flushTimer);
+      this.flushTimer = null;
+    }
+
     await this.flushDirtyChunks();
-    if (this.redis) await this.redis.quit();
+
+    if (this.redis) {
+      try {
+        await this.redis.quit();
+      } catch (err) {
+        console.error("[Storage] Error closing Redis connection:", err);
+      }
+      this.redis = null;
+    }
   }
 }
